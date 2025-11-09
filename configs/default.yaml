@@ -1,0 +1,75 @@
+# CrossGuard Default Configuration
+
+# Project Information
+project:
+  name: "CrossGuard"
+  version: "1.0.0"
+  description: "Cross-Chain Smart Contract Vulnerability Detection"
+
+# Data Configuration
+data:
+  data_dir: "data"
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  vulndb_dir: "data/CrossChain-VulnDB"
+  max_length: 2048
+  tokenizer_model: "microsoft/codebert-base"
+  chunk_overlap: 100
+  
+# Vulnerability Classes
+vulnerability_classes:
+  - "Reentrancy"
+  - "Cross-chain Bridge Attack"
+  - "Oracle Manipulation"
+  - "Access Control"
+  - "Integer Overflow/Underflow"
+
+# Feature Extraction Configuration
+feature_extraction:
+  structural:
+    hidden_dim: 128
+    output_dim: 256
+    num_layers: 3
+  textual:
+    model_name: "microsoft/codebert-base"
+    max_length: 512
+    output_dim: 256
+  interaction:
+    output_dim: 256
+
+# Fusion Configuration
+fusion:
+  feature_dim: 256
+  hidden_dim: 128
+
+# Model Configuration
+model:
+  feature_dim: 256
+  hidden_dim: 128
+  n_way: 5
+  k_shot: 1
+
+# Training Configuration
+training:
+  n_episodes: 1000
+  n_query: 15
+  learning_rate: 1e-3
+  batch_size: 32
+
+# Evaluation Configuration
+evaluation:
+  n_test_episodes: 100
+  metrics:
+    - "accuracy"
+    - "precision"
+    - "recall"
+    - "f1"
+
+# Paths
+paths:
+  models_dir: "models"
+  checkpoints_dir: "models/checkpoints"
+  logs_dir: "logs"
+
+# Random Seed
+seed: 42

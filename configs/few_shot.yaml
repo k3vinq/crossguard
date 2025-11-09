@@ -1,0 +1,47 @@
+# CrossGuard Few-Shot Learning Configuration
+
+# Extends default.yaml with few-shot specific settings
+
+# Few-Shot Model Configuration
+model:
+  feature_dim: 256
+  hidden_dim: 128
+  n_way: 3           # Reduced for few-shot setting
+  k_shot: 5          # 5-shot learning
+
+# Few-Shot Training Configuration
+training:
+  n_episodes: 2000   # More episodes for few-shot
+  n_query: 10        # Fewer query examples
+  learning_rate: 5e-4
+  meta_learning_rate: 1e-3
+  inner_loop_steps: 5
+  outer_loop_steps: 1000
+
+# Data Configuration for Few-Shot
+data:
+  support_size: 5    # k_shot
+  query_size: 10     # n_query
+  episode_classes: 3 # n_way
+  min_samples_per_class: 20
+
+# Meta-Learning Configuration
+meta_learning:
+  algorithm: "maml"  # or "prototypical"
+  first_order: false
+  inner_lr: 1e-2
+  outer_lr: 1e-3
+  adaptation_steps: 5
+
+# Evaluation Configuration for Few-Shot
+evaluation:
+  n_test_episodes: 600
+  confidence_interval: 0.95
+  statistical_test: "t_test"
+  
+# Episode Configuration
+episode:
+  train_episodes: 10000
+  val_episodes: 1000
+  test_episodes: 600
+  episode_size: 25   # support + query per class 
