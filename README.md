@@ -383,7 +383,7 @@ If you use this codebase in your research, please cite the accompanying CrossGua
 ```bibtex
 @article{crossguard2026,
   title   = {CrossGuard: A Multi-Modal Few-Shot Learning Framework for Detecting Cross-Chain Smart Contract Vulnerabilities},
-  author  = {Tran, Tuan-Dung and Le Quoc, Khoi and Pham, Van-Hau},
+  author  = {Tuan-Dung Tran and Khoi Le Quoc  and Van-Hau Pham},
   year    = {2026}
 }
 ```
