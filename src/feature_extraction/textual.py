@@ -1,13 +1,14 @@
 """
 Textual feature extraction module for CrossGuard
 Extracts features using CodeBERT embeddings
+Paper-aligned: outputs raw CodeBERT embedding (768-d), projection happens in fusion
 """
 
 import logging
 import torch
 import torch.nn as nn
 from transformers import AutoModel, AutoTokenizer
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -17,31 +18,38 @@ class TextualFeatureExtractor:
     Extracts textual features from Solidity contracts using CodeBERT
     """
     
-    def __init__(self, model_name: str = "microsoft/codebert-base", 
-                 max_length: int = 512, output_dim: int = 256):
+    def __init__(
+        self, 
+        model_name: str = "microsoft/codebert-base", 
+        max_length: int = 512,
+        pooling: str = "cls",  # cls or mean
+        device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    ):
         """
         Initialize textual feature extractor
         
         Args:
             model_name: Pretrained CodeBERT model name
             max_length: Maximum sequence length for tokenization
-            output_dim: Dimension of output feature embeddings
+            pooling: Pooling strategy (cls or mean)
+            device: Device for computation
         """
         self.model_name = model_name
         self.max_length = max_length
-        self.output_dim = output_dim
+        self.pooling = pooling
+        self.device = device
         
         # Load pretrained CodeBERT model and tokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModel.from_pretrained(model_name)
-        
-        # Projection layer to match output dimension
-        self.projection = nn.Linear(self.model.config.hidden_size, output_dim)
+        self.model = AutoModel.from_pretrained(model_name).to(device)
         
         # Set model to evaluation mode
         self.model.eval()
         
-        logger.info(f"Initialized TextualFeatureExtractor with model: {model_name}")
+        # Output dimension is CodeBERT hidden size (768)
+        self.output_dim = self.model.config.hidden_size
+        
+        logger.info(f"Initialized TextualFeatureExtractor with model: {model_name}, pooling: {pooling}, device: {device}")
     
     def tokenize_code(self, code: str) -> Dict[str, torch.Tensor]:
         """
@@ -63,8 +71,8 @@ class TextualFeatureExtractor:
         )
         
         return {
-            'input_ids': encoding['input_ids'],
-            'attention_mask': encoding['attention_mask']
+            'input_ids': encoding['input_ids'].to(self.device),
+            'attention_mask': encoding['attention_mask'].to(self.device)
         }
     
     def extract_features(self, code: str) -> torch.Tensor:
@@ -75,7 +83,7 @@ class TextualFeatureExtractor:
             code: Solidity contract source code
             
         Returns:
-            Textual feature embedding tensor
+            Textual feature embedding tensor [output_dim] (768-d for CodeBERT)
         """
         # Tokenize the code
         inputs = self.tokenize_code(code)
@@ -87,44 +95,19 @@ class TextualFeatureExtractor:
                 attention_mask=inputs['attention_mask']
             )
             
-            # Use CLS token embedding or mean pooling
-            # Here we use CLS token (first token)
-            cls_embedding = outputs.last_hidden_state[:, 0, :]  # [1, hidden_size]
+            if self.pooling == "cls":
+                # Use CLS token embedding (first token)
+                features = outputs.last_hidden_state[:, 0, :]  # [1, 768]
+            elif self.pooling == "mean":
+                # Use mean pooling over all tokens
+                mask = inputs['attention_mask'].unsqueeze(-1)  # [1, seq_len, 1]
+                hidden = outputs.last_hidden_state  # [1, seq_len, 768]
+                masked_hidden = hidden * mask
+                features = masked_hidden.sum(dim=1) / mask.sum(dim=1)  # [1, 768]
+            else:
+                raise ValueError(f"Unknown pooling method: {self.pooling}")
             
-            # Project to desired output dimension
-            features = self.projection(cls_embedding)  # [1, output_dim]
-            
-        return features.squeeze(0)  # Remove batch dimension
-    
-    def extract_features_with_attention(self, code: str) -> tuple:
-        """
-        Extract textual features along with attention weights
-        
-        Args:
-            code: Solidity contract source code
-            
-        Returns:
-            Tuple of (features, attention_weights)
-        """
-        inputs = self.tokenize_code(code)
-        
-        with torch.no_grad():
-            # Get CodeBERT embeddings with attention
-            outputs = self.model(
-                input_ids=inputs['input_ids'],
-                attention_mask=inputs['attention_mask'],
-                output_attentions=True
-            )
-            
-            # Extract features
-            cls_embedding = outputs.last_hidden_state[:, 0, :]
-            features = self.projection(cls_embedding).squeeze(0)
-            
-            # Extract attention weights (average across heads and layers)
-            attention_weights = torch.stack(outputs.attentions)  # [layers, batch, heads, seq, seq]
-            avg_attention = torch.mean(attention_weights, dim=(0, 2))  # [batch, seq, seq]
-            
-        return features, avg_attention.squeeze(0)
+        return features.squeeze(0)  # Remove batch dimension -> [768]
     
     def extract_batch_features(self, contracts: List[str]) -> torch.Tensor:
         """
@@ -134,92 +117,18 @@ class TextualFeatureExtractor:
             contracts: List of contract source codes
             
         Returns:
-            Batch of textual feature embeddings
+            Batch of textual feature embeddings [batch_size, 768]
         """
         features = []
         
         for i, code in enumerate(contracts):
             logger.info(f"Extracting textual features for contract {i+1}/{len(contracts)}")
-            feature = self.extract_features(code)
-            features.append(feature)
+            try:
+                feature = self.extract_features(code)
+                features.append(feature)
+            except Exception as e:
+                logger.error(f"Failed to extract textual features from contract {i}: {e}")
+                # Fallback to zero embedding
+                features.append(torch.zeros(self.output_dim, device=self.device))
         
-        return torch.stack(features)
-    
-    def extract_chunk_features(self, code_chunks: List[str]) -> torch.Tensor:
-        """
-        Extract features from multiple code chunks and aggregate
-        
-        Args:
-            code_chunks: List of code chunks from a single contract
-            
-        Returns:
-            Aggregated textual feature embedding
-        """
-        chunk_features = []
-        
-        for chunk in code_chunks:
-            features = self.extract_features(chunk)
-            chunk_features.append(features)
-        
-        if chunk_features:
-            # Aggregate chunks using mean pooling
-            aggregated_features = torch.mean(torch.stack(chunk_features), dim=0)
-        else:
-            # Handle empty chunks case
-            aggregated_features = torch.zeros(self.output_dim)
-        
-        return aggregated_features
-    
-    def fine_tune_on_domain(self, contracts: List[Dict[str, Any]], 
-                           labels: List[int], epochs: int = 3):
-        """
-        Fine-tune CodeBERT on domain-specific contracts
-        
-        Args:
-            contracts: List of contract dictionaries with 'code' field
-            labels: Vulnerability labels for contracts
-            epochs: Number of training epochs
-        """
-        logger.info("Starting domain-specific fine-tuning")
-        
-        # Set model to training mode
-        self.model.train()
-        
-        # Setup optimizer
-        optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-5)
-        criterion = nn.CrossEntropyLoss()
-        
-        # Add classification head for fine-tuning
-        num_classes = len(set(labels))
-        classifier = nn.Linear(self.model.config.hidden_size, num_classes)
-        
-        for epoch in range(epochs):
-            total_loss = 0
-            
-            for contract, label in zip(contracts, labels):
-                optimizer.zero_grad()
-                
-                # Tokenize and forward pass
-                inputs = self.tokenize_code(contract['code'])
-                outputs = self.model(
-                    input_ids=inputs['input_ids'],
-                    attention_mask=inputs['attention_mask']
-                )
-                
-                # Classification
-                cls_output = outputs.last_hidden_state[:, 0, :]
-                logits = classifier(cls_output)
-                
-                # Compute loss
-                loss = criterion(logits, torch.tensor([label]))
-                loss.backward()
-                optimizer.step()
-                
-                total_loss += loss.item()
-            
-            avg_loss = total_loss / len(contracts)
-            logger.info(f"Epoch {epoch+1}/{epochs}, Average Loss: {avg_loss:.4f}")
-        
-        # Set back to evaluation mode
-        self.model.eval()
-        logger.info("Fine-tuning completed") 
+        return torch.stack(features) 

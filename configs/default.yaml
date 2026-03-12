@@ -1,75 +1,116 @@
 # CrossGuard Default Configuration
+# Paper-aligned architecture settings
 
-# Project Information
-project:
-  name: "CrossGuard"
-  version: "1.0.0"
-  description: "Cross-Chain Smart Contract Vulnerability Detection"
-
-# Data Configuration
-data:
-  data_dir: "data"
-  raw_dir: "data/raw"
-  processed_dir: "data/processed"
-  vulndb_dir: "data/CrossChain-VulnDB"
-  max_length: 2048
-  tokenizer_model: "microsoft/codebert-base"
-  chunk_overlap: 100
-  
-# Vulnerability Classes
-vulnerability_classes:
-  - "Reentrancy"
-  - "Cross-chain Bridge Attack"
-  - "Oracle Manipulation"
-  - "Access Control"
-  - "Integer Overflow/Underflow"
-
-# Feature Extraction Configuration
-feature_extraction:
-  structural:
-    hidden_dim: 128
-    output_dim: 256
-    num_layers: 3
-  textual:
-    model_name: "microsoft/codebert-base"
-    max_length: 512
-    output_dim: 256
-  interaction:
-    output_dim: 256
-
-# Fusion Configuration
-fusion:
-  feature_dim: 256
-  hidden_dim: 128
-
-# Model Configuration
+# Model architecture
 model:
+  shared_dim: 256  # Shared dimension for fusion
   feature_dim: 256
   hidden_dim: 128
   n_way: 5
   k_shot: 1
 
-# Training Configuration
-training:
-  n_episodes: 1000
+# Structural modality (CPG + GGNN)
+structural:
+  enabled: true
+  hidden_dim: 128
+  output_dim: 256
+  num_propagation_steps: 5
+  use_edge_types: true
+  readout_method: "mean"  # mean | attention | gated
+  use_residual: true
+
+# Textual modality (CodeBERT)
+textual:
+  enabled: true
+  model_name: "microsoft/codebert-base"
+  max_length: 512
+  pooling: "cls"  # cls | mean
+  output_dim: 768  # CodeBERT native output
+  projection_dim: 256  # Project to shared dimension
+  chunk_strategy: "function"  # function | sliding | truncate
+  chunk_aggregation: "mean"  # mean | max | attention
+
+# Interaction modality (Protocol-aware semantics)
+interaction:
+  enabled: true
+  encoder_type: "structured"  # structured | set | graph
+  output_dim: 256
+  enable_mythril: false  # Optional symbolic execution
+  use_slither_ir: true
+
+# Fusion module (Paper-aligned)
+fusion:
+  method: "weighted_sum"  # Paper: normalized projection + lightweight scoring
+  scoring_hidden_dim: 64
+  use_layer_norm: true
+  use_l2_norm: true
+  shared_scoring: true  # Use same scoring network for all modalities
+
+# Few-shot learning
+few_shot:
+  n_way: 5
+  k_shot: 1
   n_query: 15
-  learning_rate: 1e-3
-  batch_size: 32
+  temperature: 1.0
+  distance_metric: "euclidean"  # euclidean | cosine
+  prototype_from: "support_mean"
 
-# Evaluation Configuration
+# Data configuration
+data:
+  tokenizer_model: "microsoft/codebert-base"
+  max_length: 512
+  split_protocol: "project_wise"  # project_wise | time_wise | chain_wise | random
+  seed: 42
+  min_samples_per_class: 20
+
+# Training configuration
+training:
+  n_episodes: 10000
+  n_query: 15
+  learning_rate: 5e-4
+  meta_learning_rate: 1e-3
+  batch_size: 4
+  optimizer: "adam"
+  scheduler: "cosine"
+  warmup_steps: 100
+  max_epochs: 50
+  early_stopping_patience: 10
+
+# Evaluation configuration
 evaluation:
-  n_test_episodes: 100
+  n_test_episodes: 600
+  confidence_interval: 0.95
   metrics:
-    - "accuracy"
-    - "precision"
-    - "recall"
-    - "f1"
+    - accuracy
+    - precision
+    - recall
+    - f1
+    - pr_auc
 
-# Paths
-paths:
-  models_dir: "models"
-  checkpoints_dir: "models/checkpoints"
-  logs_dir: "logs"
+# Ablation controls
+ablation:
+  enable_structural: true
+  enable_textual: true
+  enable_interaction: true
 
-# Random Seed
-seed: 42
+# Caching
+caching:
+  enable_cpg_cache: true
+  enable_feature_cache: true
+  cache_dir: "cache"
+  cache_version: "v1"
+
+# Runtime
+runtime:
+  device: "cuda"  # cuda | cpu
+  num_workers: 4
+  pin_memory: true
+  mixed_precision: false
+  deterministic: true
+
+# Logging
+logging:
+  level: "INFO"
+  log_dir: "logs/experiments"
+  tensorboard: false
+  wandb: false

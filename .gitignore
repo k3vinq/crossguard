@@ -93,3 +93,6 @@ secrets.yml
 
 # Ignore wheel files
 *.whl
+
+# Document
+document/

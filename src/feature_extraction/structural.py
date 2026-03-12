@@ -1,365 +1,395 @@
 """
-Structural feature extraction module for CrossGuard
-Extracts features using Code Property Graphs (CPG) and Graph Neural Networks
+Structural Feature Extraction using CPG and GGNN
+Real implementation using Code Property Graph and Gated Graph Neural Networks
 """
 
 import logging
 import torch
 import torch.nn as nn
-import networkx as nx
-from typing import Dict, List, Any, Tuple
+import torch.nn.functional as F
+from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
-import re
+
+from src.graphs.cpg_builder import CPGBuilder
+from src.graphs.cpg_schema import CodePropertyGraph, NodeType, EdgeType
 
 logger = logging.getLogger(__name__)
 
-class CodePropertyGraph:
+
+class GatedGraphNeuralNetwork(nn.Module):
     """
-    Builds Code Property Graphs from Solidity contracts
+    Gated Graph Neural Network for CPG encoding
+    Uses GRU-style message passing over typed edges
     """
     
-    def __init__(self):
-        self.node_types = [
-            'FUNCTION', 'VARIABLE', 'CALL', 'ASSIGNMENT', 
-            'CONDITION', 'LOOP', 'CONTRACT', 'MODIFIER'
-        ]
-        
-    def extract_ast_nodes(self, code: str) -> List[Dict[str, Any]]:
+    def __init__(
+        self,
+        node_feature_dim: int = 64,
+        edge_feature_dim: int = 16,
+        hidden_dim: int = 128,
+        output_dim: int = 256,
+        num_steps: int = 5,
+        num_node_types: int = 20,
+        num_edge_types: int = 15,
+        use_edge_types: bool = True,
+        readout_method: str = "mean",
+        use_residual: bool = True
+    ):
         """
-        Extract AST-like nodes from Solidity code using a lightweight,
-        regex-and-brace-scanning approach.
-
-        Note: This is not a full parser. For robust CPG construction use
-        a Solidity parser such as solidity-parser (JS) or tree-sitter with the
-        solidity grammar. This implementation improves on the placeholder by
-        extracting contracts, functions, modifiers, variable declarations,
-        control statements and function calls with approximate source spans.
-        """
-        nodes: List[Dict[str, Any]] = []
-
-        def find_matching_brace(text: str, start: int) -> int:
-            """Find index of matching closing brace starting from an opening brace at start."""
-            assert text[start] == '{'
-            depth = 0
-            for i in range(start, len(text)):
-                if text[i] == '{':
-                    depth += 1
-                elif text[i] == '}':
-                    depth -= 1
-                    if depth == 0:
-                        return i
-            return len(text) - 1
-
-        lowered = code.lower()
-
-        # 1) Extract contract blocks
-        for match in re.finditer(r'contract\s+(\w+)', code):
-            cname = match.group(1)
-            # find opening brace after contract name
-            open_idx = code.find('{', match.end())
-            if open_idx == -1:
-                continue
-            close_idx = find_matching_brace(code, open_idx)
-            body = code[open_idx+1:close_idx]
-            nodes.append({
-                'type': 'CONTRACT',
-                'name': cname,
-                'start': match.start(),
-                'end': close_idx,
-                'code': body
-            })
-
-            # Within contract body, extract functions and modifiers
-            offset = open_idx + 1
-            i = 0
-            while True:
-                # search for next function or modifier keyword
-                fn_match = re.search(r'\b(function|modifier)\s+(\w+)', code[offset:])
-                if not fn_match:
-                    break
-                kw = fn_match.group(1)
-                name = fn_match.group(2)
-                fn_start = offset + fn_match.start()
-
-                # find the first brace after the function signature
-                brace_idx = code.find('{', fn_start)
-                if brace_idx == -1:
-                    offset = fn_start + len(name)
-                    continue
-                brace_end = find_matching_brace(code, brace_idx)
-                fn_body = code[brace_idx+1:brace_end]
-
-                node_type = 'FUNCTION' if kw == 'function' else 'MODIFIER'
-                nodes.append({
-                    'type': node_type,
-                    'name': name,
-                    'start': fn_start,
-                    'end': brace_end,
-                    'code': fn_body
-                })
-
-                offset = brace_end + 1
-
-        # 2) Extract free functions (outside explicit contract) as fallback
-        if 'function' in lowered and not any(n for n in nodes if n['type'] == 'FUNCTION'):
-            offset = 0
-            while True:
-                fm = re.search(r'\bfunction\s+(\w+)', code[offset:])
-                if not fm:
-                    break
-                name = fm.group(1)
-                fn_start = offset + fm.start()
-                brace_idx = code.find('{', fn_start)
-                if brace_idx == -1:
-                    offset = fn_start + len(name)
-                    continue
-                brace_end = find_matching_brace(code, brace_idx)
-                fn_body = code[brace_idx+1:brace_end]
-                nodes.append({
-                    'type': 'FUNCTION',
-                    'name': name,
-                    'start': fn_start,
-                    'end': brace_end,
-                    'code': fn_body
-                })
-                offset = brace_end + 1
-
-        # 3) Variable declarations and assignments
-        # naive pattern: type name; or type name = ...;
-        var_pattern = re.compile(r'\b(mapping|uint\d*|int\d*|address|bool|string|bytes)\s+(\w+)')
-        for m in var_pattern.finditer(code):
-            varname = m.group(2)
-            # avoid duplicating function/contract names
-            if any(n for n in nodes if n.get('name') == varname):
-                continue
-            nodes.append({
-                'type': 'VARIABLE',
-                'name': varname,
-                'start': m.start(),
-                'end': m.end(),
-                'code': code[m.start():m.end()]
-            })
-
-        # 4) Control structures and conditions
-        for kw in ['require', 'if', 'for', 'while', 'assert']:
-            for m in re.finditer(rf'\b{kw}\b\s*\(', code):
-                nodes.append({
-                    'type': 'CONDITION' if kw in ('require', 'assert', 'if') else 'LOOP',
-                    'name': f'{kw}_{m.start()}',
-                    'start': m.start(),
-                    'end': m.end(),
-                    'code': code[m.start():m.end()+50]
-                })
-
-        # 5) Function calls and assignments (as light-weight nodes)
-        # function call pattern: name(...)
-        for m in re.finditer(r'(\w+)\s*\(', code):
-            name = m.group(1)
-            # skip keywords
-            if name in ('if', 'for', 'while', 'require', 'assert', 'return'):
-                continue
-            nodes.append({
-                'type': 'CALL',
-                'name': name,
-                'start': m.start(),
-                'end': m.end(),
-                'code': code[m.start():m.end()+20]
-            })
-
-        # Optional: sort nodes by their position in source for deterministic graph construction
-        nodes.sort(key=lambda n: n.get('start', 0))
-
-        return nodes
-    
-    def build_graph(self, code: str) -> nx.DiGraph:
-        """
-        Build a directed graph representing code structure
+        Initialize GGNN
         
         Args:
-            code: Solidity contract source code
-            
-        Returns:
-            NetworkX directed graph
+            node_feature_dim: Initial node feature dimension
+            edge_feature_dim: Edge feature dimension
+            hidden_dim: Hidden state dimension
+            output_dim: Final output dimension
+            num_steps: Number of propagation steps
+            num_node_types: Number of node type categories
+            num_edge_types: Number of edge type categories
+            use_edge_types: Whether to use typed edges
+            readout_method: Graph-level readout method
+            use_residual: Whether to use residual connections
         """
-        graph = nx.DiGraph()
-        nodes = self.extract_ast_nodes(code)
+        super().__init__()
         
-        # Add nodes to graph
-        for i, node in enumerate(nodes):
-            graph.add_node(i, **node)
-        
-        # Add edges based on control flow and data dependencies
-        for i in range(len(nodes) - 1):
-            graph.add_edge(i, i + 1, relation='control_flow')
-            
-        return graph
-    
-    def graph_to_tensors(self, graph: nx.DiGraph) -> Dict[str, torch.Tensor]:
-        """
-        Convert NetworkX graph to tensor format for neural network input
-        
-        Args:
-            graph: NetworkX directed graph
-            
-        Returns:
-            Dictionary with graph tensors
-        """
-        num_nodes = len(graph.nodes())
-        
-        if num_nodes == 0:
-            # Handle empty graph case
-            return {
-                'node_features': torch.zeros(1, len(self.node_types)),
-                'edge_index': torch.zeros(2, 0, dtype=torch.long),
-                'edge_attr': torch.zeros(0, 1)
-            }
-        
-        # Node features (one-hot encoding of node types)
-        node_features = torch.zeros(num_nodes, len(self.node_types))
-        for i, (node_id, data) in enumerate(graph.nodes(data=True)):
-            node_type = data.get('type', 'UNKNOWN')
-            if node_type in self.node_types:
-                type_idx = self.node_types.index(node_type)
-                node_features[i, type_idx] = 1.0
-        
-        # Edge connections
-        edges = list(graph.edges())
-        if edges:
-            edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
-            edge_attr = torch.ones(len(edges), 1)  # Simple edge attributes
-        else:
-            edge_index = torch.zeros(2, 0, dtype=torch.long)
-            edge_attr = torch.zeros(0, 1)
-        
-        return {
-            'node_features': node_features,
-            'edge_index': edge_index,
-            'edge_attr': edge_attr
-        }
-
-class GGNN(nn.Module):
-    """
-    Gated Graph Neural Network for processing Code Property Graphs
-    """
-    
-    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, num_layers: int = 3):
-        super(GGNN, self).__init__()
-        
-        self.input_dim = input_dim
+        self.node_feature_dim = node_feature_dim
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim
-        self.num_layers = num_layers
+        self.num_steps = num_steps
+        self.use_edge_types = use_edge_types
+        self.readout_method = readout_method
+        self.use_residual = use_residual
         
-        # Input projection
-        self.input_projection = nn.Linear(input_dim, hidden_dim)
+        # Node type embeddings
+        self.node_type_embedding = nn.Embedding(num_node_types, node_feature_dim)
         
-        # GRU cells for each layer
-        self.gru_cells = nn.ModuleList([
-            nn.GRUCell(hidden_dim, hidden_dim) for _ in range(num_layers)
-        ])
+        # Edge type embeddings
+        if use_edge_types:
+            self.edge_type_embedding = nn.Embedding(num_edge_types, edge_feature_dim)
         
-        # Message passing networks
-        self.message_nets = nn.ModuleList([
-            nn.Linear(hidden_dim, hidden_dim) for _ in range(num_layers)
-        ])
+        # Initial projection to hidden dimension
+        self.input_projection = nn.Linear(node_feature_dim, hidden_dim)
+        
+        # GRU for message passing
+        if use_edge_types:
+            self.gru = nn.GRUCell(hidden_dim + edge_feature_dim, hidden_dim)
+        else:
+            self.gru = nn.GRUCell(hidden_dim, hidden_dim)
+        
+        # Message transformation
+        self.message_transform = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.1)
+        )
+        
+        # Readout layers
+        if readout_method == "attention":
+            self.attention_weights = nn.Linear(hidden_dim, 1)
+        elif readout_method == "gated":
+            self.gate = nn.Linear(hidden_dim, 1)
         
         # Output projection
-        self.output_projection = nn.Linear(hidden_dim, output_dim)
+        self.output_projection = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(hidden_dim, output_dim)
+        )
         
-    def forward(self, node_features: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        logger.info(f"Initialized GGNN with {num_steps} steps, hidden_dim={hidden_dim}")
+    
+    def forward(
+        self,
+        node_features: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_types: Optional[torch.Tensor] = None,
+        batch: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """
         Forward pass through GGNN
         
         Args:
-            node_features: Node feature tensor [num_nodes, input_dim]
+            node_features: Node feature tensor [num_nodes, node_feature_dim]
             edge_index: Edge connectivity [2, num_edges]
+            edge_types: Edge type indices [num_edges] (optional)
+            batch: Batch assignment for nodes [num_nodes] (optional)
             
         Returns:
-            Graph embedding tensor [output_dim]
+            Graph-level embedding [batch_size, output_dim]
         """
-        # Initial hidden states
-        hidden = torch.tanh(self.input_projection(node_features))
+        # Project node features to hidden dimension
+        h = self.input_projection(node_features)  # [num_nodes, hidden_dim]
         
-        # Message passing layers
-        for layer in range(self.num_layers):
+        # Message passing for num_steps iterations
+        for step in range(self.num_steps):
+            h_prev = h
+            
             # Aggregate messages from neighbors
-            messages = torch.zeros_like(hidden)
+            messages = self._aggregate_messages(h, edge_index, edge_types)
             
-            if edge_index.size(1) > 0:  # Check if there are edges
-                source_nodes = edge_index[0]
-                target_nodes = edge_index[1]
-                
-                # Compute messages
-                source_hidden = hidden[source_nodes]
-                transformed_messages = self.message_nets[layer](source_hidden)
-                
-                # Aggregate messages by target node
-                messages.index_add_(0, target_nodes, transformed_messages)
+            # Update node states with GRU
+            h = self.gru(messages, h)
             
-            # Update hidden states using GRU
-            hidden = self.gru_cells[layer](messages, hidden)
+            # Residual connection
+            if self.use_residual and step > 0:
+                h = h + h_prev
         
-        # Global pooling (mean pooling over all nodes)
-        graph_embedding = torch.mean(hidden, dim=0)
+        # Graph-level readout
+        graph_embedding = self._readout(h, batch)
         
-        # Output projection
+        # Final projection
         output = self.output_projection(graph_embedding)
         
         return output
+    
+    def _aggregate_messages(
+        self,
+        h: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_types: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Aggregate messages from neighboring nodes
+        
+        Args:
+            h: Current node hidden states [num_nodes, hidden_dim]
+            edge_index: Edge connectivity [2, num_edges]
+            edge_types: Edge type indices [num_edges]
+            
+        Returns:
+            Aggregated messages [num_nodes, hidden_dim]
+        """
+        num_nodes = h.size(0)
+        
+        # Get source and target nodes
+        source_nodes = edge_index[0]  # [num_edges]
+        target_nodes = edge_index[1]  # [num_edges]
+        
+        # Get messages from source nodes
+        source_features = h[source_nodes]  # [num_edges, hidden_dim]
+        
+        # Transform messages
+        messages = self.message_transform(source_features)  # [num_edges, hidden_dim]
+        
+        # Incorporate edge type information
+        if self.use_edge_types and edge_types is not None:
+            edge_embeddings = self.edge_type_embedding(edge_types)  # [num_edges, edge_feature_dim]
+            messages = torch.cat([messages, edge_embeddings], dim=-1)  # [num_edges, hidden_dim + edge_feature_dim]
+        
+        # Aggregate messages to target nodes (sum aggregation)
+        aggregated = torch.zeros(
+            num_nodes, messages.size(-1),
+            dtype=messages.dtype, device=messages.device
+        )
+        aggregated.index_add_(0, target_nodes, messages)
+        
+        return aggregated
+    
+    def _readout(self, h: torch.Tensor, batch: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Graph-level readout from node embeddings
+        
+        Args:
+            h: Node hidden states [num_nodes, hidden_dim]
+            batch: Batch assignment [num_nodes]
+            
+        Returns:
+            Graph-level embedding [batch_size, hidden_dim]
+        """
+        if batch is None:
+            # Single graph case
+            batch = torch.zeros(h.size(0), dtype=torch.long, device=h.device)
+        
+        num_graphs = batch.max().item() + 1
+        
+        if self.readout_method == "mean":
+            # Mean pooling
+            graph_embedding = torch.zeros(
+                num_graphs, h.size(-1),
+                dtype=h.dtype, device=h.device
+            )
+            for i in range(num_graphs):
+                mask = (batch == i)
+                graph_embedding[i] = h[mask].mean(dim=0)
+        
+        elif self.readout_method == "attention":
+            # Attention pooling
+            attention_scores = self.attention_weights(h).squeeze(-1)  # [num_nodes]
+            
+            graph_embedding = torch.zeros(
+                num_graphs, h.size(-1),
+                dtype=h.dtype, device=h.device
+            )
+            for i in range(num_graphs):
+                mask = (batch == i)
+                scores = attention_scores[mask]
+                weights = F.softmax(scores, dim=0)
+                graph_embedding[i] = (h[mask] * weights.unsqueeze(-1)).sum(dim=0)
+        
+        elif self.readout_method == "gated":
+            # Gated pooling
+            gates = torch.sigmoid(self.gate(h))  # [num_nodes, 1]
+            
+            graph_embedding = torch.zeros(
+                num_graphs, h.size(-1),
+                dtype=h.dtype, device=h.device
+            )
+            for i in range(num_graphs):
+                mask = (batch == i)
+                gated_h = h[mask] * gates[mask]
+                graph_embedding[i] = gated_h.sum(dim=0)
+        
+        else:
+            raise ValueError(f"Unknown readout method: {self.readout_method}")
+        
+        return graph_embedding
+
 
 class StructuralFeatureExtractor:
     """
-    Main class for extracting structural features from contracts
+    Structural feature extractor using CPG and GGNN
+    Replaces regex-based mock implementation with real parser-backed analysis
     """
     
-    def __init__(self, hidden_dim: int = 128, output_dim: int = 256):
-        self.cpg_builder = CodePropertyGraph()
-        self.ggnn = GGNN(
-            input_dim=len(self.cpg_builder.node_types),
-            hidden_dim=hidden_dim,
-            output_dim=output_dim
-        )
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        output_dim: int = 256,
+        num_propagation_steps: int = 5,
+        use_edge_types: bool = True,
+        readout_method: str = "mean",
+        use_residual: bool = True,
+        device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    ):
+        """
+        Initialize structural feature extractor
         
+        Args:
+            hidden_dim: GGNN hidden dimension
+            output_dim: Output embedding dimension
+            num_propagation_steps: Number of message passing steps
+            use_edge_types: Whether to use typed edges
+            readout_method: Graph readout method
+            use_residual: Use residual connections
+            device: Device for computation
+        """
+        self.hidden_dim = hidden_dim
+        self.output_dim = output_dim
+        self.device = device
+        
+        # Initialize CPG builder
+        self.cpg_builder = CPGBuilder()
+        
+        # Initialize GGNN
+        self.ggnn = GatedGraphNeuralNetwork(
+            node_feature_dim=64,
+            hidden_dim=hidden_dim,
+            output_dim=output_dim,
+            num_steps=num_propagation_steps,
+            use_edge_types=use_edge_types,
+            readout_method=readout_method,
+            use_residual=use_residual
+        ).to(device)
+        
+        # Node type to index mapping
+        self.node_type_to_idx = {nt: i for i, nt in enumerate(NodeType)}
+        self.edge_type_to_idx = {et: i for i, et in enumerate(EdgeType)}
+        
+        logger.info(f"Initialized StructuralFeatureExtractor with CPG+GGNN on {device}")
+    
     def extract_features(self, code: str) -> torch.Tensor:
         """
         Extract structural features from a single contract
         
         Args:
-            code: Solidity contract source code
+            code: Solidity source code
             
         Returns:
-            Structural feature embedding
+            Structural feature embedding [output_dim]
         """
-        # Build Code Property Graph
-        graph = self.cpg_builder.build_graph(code)
+        # Build CPG
+        cpg = self.cpg_builder.build_from_code(code)
         
-        # Convert to tensors
-        graph_tensors = self.cpg_builder.graph_to_tensors(graph)
+        # Convert CPG to graph tensors
+        node_features, edge_index, edge_types = self._cpg_to_tensors(cpg)
         
-        # Extract features using GGNN
+        # Run GGNN
         with torch.no_grad():
-            features = self.ggnn(
-                graph_tensors['node_features'],
-                graph_tensors['edge_index']
-            )
+            self.ggnn.eval()
+            embedding = self.ggnn(node_features, edge_index, edge_types)
         
-        return features
+        return embedding.squeeze(0)  # [output_dim]
     
-    def extract_batch_features(self, contracts: List[str]) -> torch.Tensor:
+    def extract_batch_features(self, codes: List[str]) -> torch.Tensor:
         """
         Extract structural features for a batch of contracts
         
         Args:
-            contracts: List of contract source codes
+            codes: List of Solidity source codes
             
         Returns:
-            Batch of structural feature embeddings
+            Batch of structural embeddings [batch_size, output_dim]
         """
-        features = []
+        batch_embeddings = []
         
-        for i, code in enumerate(contracts):
-            logger.info(f"Extracting structural features for contract {i+1}/{len(contracts)}")
-            feature = self.extract_features(code)
-            features.append(feature)
+        for i, code in enumerate(codes):
+            logger.info(f"Extracting structural features {i+1}/{len(codes)}")
+            try:
+                embedding = self.extract_features(code)
+                batch_embeddings.append(embedding)
+            except Exception as e:
+                logger.error(f"Failed to extract features from contract {i}: {e}")
+                # Use zero embedding as fallback
+                batch_embeddings.append(torch.zeros(self.output_dim, device=self.device))
         
-        return torch.stack(features) 
+        return torch.stack(batch_embeddings)
+    
+    def _cpg_to_tensors(self, cpg: CodePropertyGraph) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Convert CPG to tensor format for GGNN
+        
+        Args:
+            cpg: Code Property Graph
+            
+        Returns:
+            node_features: [num_nodes, node_feature_dim]
+            edge_index: [2, num_edges]
+            edge_types: [num_edges]
+        """
+        # Build node ID to index mapping
+        node_ids = list(cpg._node_index.keys())
+        node_id_to_idx = {nid: i for i, nid in enumerate(node_ids)}
+        
+        # Extract node features
+        node_types = []
+        for node_id in node_ids:
+            node = cpg.get_node(node_id)
+            node_type_idx = self.node_type_to_idx.get(node.node_type, 0)
+            node_types.append(node_type_idx)
+        
+        node_type_tensor = torch.tensor(node_types, dtype=torch.long, device=self.device)
+        node_features = self.ggnn.node_type_embedding(node_type_tensor)  # [num_nodes, node_feature_dim]
+        
+        # Extract edges
+        sources = []
+        targets = []
+        edge_type_list = []
+        
+        for edge in cpg._edge_index:
+            if edge.source_id in node_id_to_idx and edge.target_id in node_id_to_idx:
+                sources.append(node_id_to_idx[edge.source_id])
+                targets.append(node_id_to_idx[edge.target_id])
+                edge_type_idx = self.edge_type_to_idx.get(edge.edge_type, 0)
+                edge_type_list.append(edge_type_idx)
+        
+        if len(sources) == 0:
+            # Empty graph - create self-loops
+            sources = list(range(len(node_ids)))
+            targets = list(range(len(node_ids)))
+            edge_type_list = [0] * len(node_ids)
+        
+        edge_index = torch.tensor([sources, targets], dtype=torch.long, device=self.device)
+        edge_types = torch.tensor(edge_type_list, dtype=torch.long, device=self.device)
+        
+        return node_features, edge_index, edge_types

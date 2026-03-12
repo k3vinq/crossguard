@@ -378,3 +378,58 @@ class VulnerabilityDataLoader:
         }
         
         return stats
+
+
+# Helper functions for training/testing scripts
+
+def load_dataset(data_dir: str, split: str = 'train') -> List[Dict[str, Any]]:
+    """
+    Load dataset for a specific split
+    
+    Args:
+        data_dir: Root data directory
+        split: Data split ('train', 'val', 'test')
+        
+    Returns:
+        List of contract dictionaries
+    """
+    loader = VulnerabilityDataLoader(data_dir)
+    split_dir = Path(data_dir) / split
+    
+    if not split_dir.exists():
+        logger.warning(f"Split directory not found: {split_dir}")
+        # Try loading from data_dir directly
+        contracts = loader.load_labeled_contracts(data_dir)
+    else:
+        contracts = loader.load_labeled_contracts(split_dir)
+    
+    logger.info(f"Loaded {len(contracts)} contracts for split '{split}'")
+    return contracts
+
+
+def prepare_few_shot_dataset(contracts: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Organize contracts by vulnerability class for few-shot sampling
+    
+    Args:
+        contracts: List of contract dictionaries
+        
+    Returns:
+        Dictionary mapping class names to lists of contracts
+    """
+    dataset_by_class = {}
+    
+    for contract in contracts:
+        vuln_type = contract.get('vulnerability_type', 'unknown')
+        
+        if vuln_type not in dataset_by_class:
+            dataset_by_class[vuln_type] = []
+        
+        dataset_by_class[vuln_type].append(contract)
+    
+    logger.info(f"Organized {len(contracts)} contracts into {len(dataset_by_class)} classes")
+    for class_name, samples in dataset_by_class.items():
+        logger.info(f"  {class_name}: {len(samples)} samples")
+    
+    return dataset_by_class
+
